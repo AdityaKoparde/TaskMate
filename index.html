@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TaskMate — Student Task Manager</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="logo">✓</span><span>TaskMate</span></div>
+    <nav id="nav" aria-label="Main navigation">
+      <button data-view="dashboard" class="active"><span aria-hidden="true">▦</span><b>Dashboard</b></button>
+      <button data-view="all"><span aria-hidden="true">☰</span><b>All Tasks</b></button>
+      <button data-view="today"><span aria-hidden="true">◉</span><b>Today</b></button>
+      <button data-view="upcoming"><span aria-hidden="true">➜</span><b>Upcoming</b></button>
+      <button data-view="completed"><span aria-hidden="true">✔</span><b>Completed</b></button>
+    </nav>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <h1>TaskMate <small>Student Task Manager</small></h1>
+      <div class="actions">
+        <span id="userName" class="user"></span>
+        <button id="logoutBtn" class="btn">Log out</button>
+        <button id="themeBtn" class="icon-btn" aria-label="Toggle dark mode">☾</button>
+        <button id="addBtn" class="btn primary">+ New task</button>
+      </div>
+    </header>
+
+    <main>
+      <!-- Dashboard view -->
+      <section id="dashboard">
+        <h2 class="welcome">Ready to conquer your day?</h2>
+        <p id="motivation" class="muted"></p>
+
+        <div id="welcomeCard" class="card welcome-card" hidden>
+          <h3>Welcome to TaskMate 👋</h3>
+          <p>Add your assignments, exams and projects, set a due date, and tick them off as you go. Your tasks are saved in this browser only, so they won't appear on other devices or browsers.</p>
+          <button id="startBtn" class="btn primary">Add your first task</button>
+          <button id="dismissWelcome" class="btn">Dismiss</button>
+        </div>
+
+        <div class="stats">
+          <div class="card stat"><span>Total</span><strong id="sTotal">0</strong></div>
+          <div class="card stat"><span>Completed</span><strong id="sDone">0</strong></div>
+          <div class="card stat"><span>Pending</span><strong id="sPending">0</strong></div>
+          <div class="card stat danger"><span>Overdue</span><strong id="sOverdue">0</strong></div>
+          <div class="card stat"><span>Due today</span><strong id="sToday">0</strong></div>
+        </div>
+
+        <div class="card">
+          <div class="row"><h3>Overall progress</h3><strong id="pctText">0%</strong></div>
+          <div class="bar" role="progressbar" aria-label="Task completion" aria-valuemin="0" aria-valuemax="100" id="pctBar"><i id="pctFill"></i></div>
+        </div>
+
+        <div class="grid2">
+          <div class="card">
+            <h3>Upcoming deadlines</h3>
+            <ul id="deadlines" class="plain"></ul>
+          </div>
+          <div class="card">
+            <h3>Study progress by subject</h3>
+            <div id="subjectProgress"></div>
+          </div>
+        </div>
+
+        <div class="row end">
+          <button id="clearBtn" class="btn">Clear completed</button>
+          <button id="resetBtn" class="btn danger-btn">Reset all data</button>
+          <button id="deleteBtn" class="btn danger-btn">Delete account</button>
+        </div>
+      </section>
+
+      <!-- Task list views -->
+      <section id="tasksView" hidden>
+        <h2 id="viewTitle">All Tasks</h2>
+        <div class="filters card">
+          <label class="grow">Search<input id="fSearch" type="search" placeholder="Title or description"></label>
+          <label>Subject<select id="fSubject"></select></label>
+          <label>Priority
+            <select id="fPriority"><option value="">All</option><option>Low</option><option>Medium</option><option>High</option></select>
+          </label>
+          <label>Status
+            <select id="fStatus"><option value="">All</option><option value="pending">Pending</option><option value="completed">Completed</option><option value="overdue">Overdue</option></select>
+          </label>
+          <label>Sort by
+            <select id="fSort"><option value="due">Due date</option><option value="priority">Priority</option><option value="created">Newest first</option></select>
+          </label>
+        </div>
+        <div id="taskList" class="tasks"></div>
+        <div id="emptyState" class="empty" hidden>
+          <div class="empty-icon" aria-hidden="true">📚</div>
+          <h3 id="emptyTitle">No tasks yet</h3>
+          <p id="emptyText" class="muted">Add a task to get started.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Add / edit dialog -->
+  <dialog id="taskDialog" aria-labelledby="dialogTitle">
+    <form id="taskForm" novalidate>
+      <h3 id="dialogTitle">New task</h3>
+      <input type="hidden" id="taskId">
+      <label>Title *<input id="fTitle" maxlength="100" required></label>
+      <p id="titleError" class="error" role="alert" hidden></p>
+      <label>Description (optional)<textarea id="fDesc" rows="3" maxlength="500"></textarea></label>
+      <div class="two">
+        <label>Subject<select id="fSubjectInput"></select></label>
+        <label>Due date *<input id="fDue" type="date" required></label>
+      </div>
+      <p id="dueError" class="error" role="alert" hidden></p>
+      <div class="two">
+        <label>Priority<select id="fPriorityInput"><option>Low</option><option selected>Medium</option><option>High</option></select></label>
+        <label>Type
+          <select id="fType"><option>Assignment</option><option>Homework</option><option>Exam</option><option>Project</option><option>Personal</option></select>
+        </label>
+      </div>
+      <div class="row end">
+        <button type="button" id="cancelBtn" class="btn">Cancel</button>
+        <button type="submit" class="btn primary">Save task</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Confirmation dialog -->
+  <dialog id="confirmDialog" aria-labelledby="confirmText">
+    <h3 id="confirmText"></h3>
+    <div class="row end">
+      <button id="confirmNo" class="btn">Cancel</button>
+      <button id="confirmYes" class="btn danger-btn">Yes, continue</button>
+    </div>
+  </dialog>
+
+  <!-- Login / sign-up screen (hidden once logged in) -->
+  <div id="authScreen" class="auth">
+    <form id="authForm" class="card auth-card" novalidate>
+      <div class="auth-brand"><span class="logo">✓</span> TaskMate</div>
+      <h2 id="authTitle">Welcome back</h2>
+      <p id="authHint" class="muted">Log in to pick up where you left off.</p>
+      <label id="nameRow" hidden>Name<input id="aName" autocomplete="name" maxlength="50"></label>
+      <label id="emailRow">Email<input id="aEmail" type="email" autocomplete="email" required></label>
+      <label id="passRow"><span id="passLabel">Password</span><input id="aPass" type="password" autocomplete="current-password" required></label>
+      <button type="button" id="forgotBtn" class="link-btn">Forgot password?</button>
+      <p id="authError" class="error" role="alert" hidden></p>
+      <p id="authInfo" class="info" role="status" hidden></p>
+      <button id="authSubmit" class="btn primary">Log in</button>
+      <button type="button" id="authSwitch" class="btn">New here? Create an account</button>
+    </form>
+  </div>
+
+  <!-- Delete account dialog -->
+  <dialog id="deleteDialog" aria-labelledby="deleteTitle">
+    <form id="deleteForm" novalidate>
+      <h3 id="deleteTitle">Delete your account?</h3>
+      <p class="muted">This permanently deletes your account and all your tasks. It cannot be undone.</p>
+      <label>Enter your password to confirm<input id="delPass" type="password" autocomplete="current-password"></label>
+      <p id="delError" class="error" role="alert" hidden></p>
+      <div class="row end">
+        <button type="button" id="delCancel" class="btn">Cancel</button>
+        <button class="btn danger-btn">Delete my account</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="script.js"></script>
+</body>
+</html>
