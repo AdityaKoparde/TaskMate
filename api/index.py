@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE, "taskmate.db")
+DB_PATH = "/tmp/taskmate.db" if os.environ.get("VERCEL") else os.path.join(BASE, "taskmate.db")
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", 8000))
 APP_URL = os.environ.get("APP_URL", f"http://localhost:{PORT}").rstrip("/")  # used in reset-email links
