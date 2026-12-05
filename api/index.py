@@ -353,3 +353,6 @@ if __name__ == "__main__":
     init_db()
     print(f"TaskMate running at http://{'localhost' if HOST == '127.0.0.1' else HOST}:{PORT}  (Ctrl+C to stop)")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    
+init_db()
+handler = Handler
