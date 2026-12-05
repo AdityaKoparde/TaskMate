@@ -1,29 +1,21 @@
-#!/usr/bin/env python3
-"""TaskMate backend. Serves the website and a JSON API backed by SQLite.
-Uses only Python's standard library, so there is nothing to install.
-Run:  python server.py   then open http://localhost:8000
-"""
-import hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, threading, time
-from email.message import EmailMessage
+import hashlib, hmac, os, re, secrets, smtplib, sqlite3, threading, time
 from datetime import date
-from http import cookies
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from email.message import EmailMessage
 from urllib.parse import urlsplit
+from flask import Flask, jsonify, make_response, request
+
+app = Flask(__name__)
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = "/tmp/taskmate.db" if os.environ.get("VERCEL") else os.path.join(BASE, "taskmate.db")
-HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", 8000))
-APP_URL = os.environ.get("APP_URL", f"http://localhost:{PORT}").rstrip("/")  # used in reset-email links
+APP_URL = os.environ.get("APP_URL", f"http://localhost:{PORT}").rstrip("/")
 SECURE_COOKIE = os.environ.get("SECURE") == "1" or bool(os.environ.get("VERCEL"))
 SESSION_SECONDS = 30 * 24 * 3600
-# Only these files are ever served, so server.py and the database stay private
-STATIC = {"/": "index.html", "/index.html": "index.html", "/style.css": "style.css", "/script.js": "script.js"}
-MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
 PRIORITIES = {"Low", "Medium", "High"}
 TYPES = {"Assignment", "Homework", "Exam", "Project", "Personal"}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-failed_logins = {}  # (ip, email) -> list of timestamps, used to slow down password guessing
+failed_logins = {}
 
 
 def db():
@@ -55,8 +47,10 @@ def init_db():
     con.close()
 
 
+init_db()
+
+
 def hash_password(password, salt):
-    """Slow, salted hash so stolen databases can't reveal passwords."""
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
 
 
@@ -65,7 +59,6 @@ def hash_token(token):
 
 
 def too_many(key, limit=5):
-    """True if this key made `limit` attempts in the last 15 minutes."""
     recent = [t for t in failed_logins.get(key, []) if t > time.time() - 900]
     failed_logins[key] = recent
     return len(recent) >= limit
@@ -75,8 +68,12 @@ def note_attempt(key):
     failed_logins.setdefault(key, []).append(time.time())
 
 
+def client_ip():
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return fwd.split(",")[0].strip() if fwd else (request.remote_addr or "unknown")
+
+
 def send_reset_email(email, link):
-    """Email the reset link via SMTP. Without SMTP_HOST set, print it to the console instead."""
     host = os.environ.get("SMTP_HOST")
     if not host:
         print(f"\n[TaskMate] Password reset link for {email} (valid 1 hour):\n  {link}\n", flush=True)
@@ -93,12 +90,11 @@ def send_reset_email(email, link):
             if os.environ.get("SMTP_USER"):
                 smtp.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASSWORD", ""))
             smtp.send_message(msg)
-    except Exception as err:  # never crash the server because of email problems
+    except Exception as err:
         print("[TaskMate] Could not send reset email:", err, flush=True)
 
 
 def clean_task(t):
-    """Validate one task from the browser. Returns a DB row tuple or None."""
     try:
         tid = str(t["id"])
         title = str(t["title"]).strip()[:100]
@@ -115,256 +111,237 @@ def clean_task(t):
             due, priority, kind, 1 if t.get("done") else 0, created)
 
 
-class Handler(BaseHTTPRequestHandler):
-    server_version = "TaskMate"
+def fail(status, message):
+    resp = make_response(jsonify({"error": message}), status)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
-    # ---------- helpers ----------
-    def send_json(self, status, obj, set_cookie=None):
-        body = json.dumps(obj).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        if set_cookie:
-            self.send_header("Set-Cookie", set_cookie)
-        self.end_headers()
-        self.wfile.write(body)
 
-    def fail(self, status, message):
-        self.send_json(status, {"error": message})
+def read_json():
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc != request.headers.get("Host"):
+        return None, fail(403, "Cross-site request blocked.")
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, fail(400, "Invalid JSON.")
+    return data, None
 
-    def read_json(self):
-        """Read a JSON object body. Sends an error and returns None if invalid."""
-        origin = self.headers.get("Origin")
-        if origin and urlsplit(origin).netloc != self.headers.get("Host"):
-            return self.fail(403, "Cross-site request blocked.")
-        if "application/json" not in self.headers.get("Content-Type", ""):
-            return self.fail(415, "Expected JSON.")
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-            if length > 1_000_000:
-                return self.fail(413, "Request too large.")
-            data = json.loads(self.rfile.read(length) or b"{}")
-        except (ValueError, UnicodeDecodeError):
-            return self.fail(400, "Invalid JSON.")
-        return data if isinstance(data, dict) else self.fail(400, "Invalid JSON.")
 
-    def session_cookie(self, token, max_age):
-        extra = "; Secure" if SECURE_COOKIE else ""
-        return f"session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{extra}"
+def attach_session(resp, con, user_id):
+    token = secrets.token_urlsafe(32)
+    con.execute("DELETE FROM sessions WHERE expires < ?", (int(time.time()),))
+    con.execute("INSERT INTO sessions VALUES (?, ?, ?)", (hash_token(token), int(time.time()) + SESSION_SECONDS, user_id))
+    con.commit()
+    resp.set_cookie("session", token, max_age=SESSION_SECONDS, httponly=True, samesite="Lax", secure=SECURE_COOKIE, path="/")
+    return resp
 
-    def current_user(self, con):
-        try:
-            jar = cookies.SimpleCookie(self.headers.get("Cookie", ""))
-        except cookies.CookieError:
-            return None
-        if "session" not in jar:
-            return None
-        return con.execute(
-            "SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id "
-            "WHERE s.token_hash = ? AND s.expires > ?",
-            (hash_token(jar["session"].value), int(time.time()))).fetchone()
 
-    def start_session(self, con, user_id):
-        token = secrets.token_urlsafe(32)
-        con.execute("DELETE FROM sessions WHERE expires < ?", (int(time.time()),))
-        con.execute("INSERT INTO sessions VALUES (?, ?, ?)", (hash_token(token), int(time.time()) + SESSION_SECONDS, user_id))
+def current_user(con):
+    token = request.cookies.get("session")
+    if not token:
+        return None
+    return con.execute(
+        "SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id "
+        "WHERE s.token_hash = ? AND s.expires > ?",
+        (hash_token(token), int(time.time()))).fetchone()
+
+
+@app.post("/api/signup")
+def signup():
+    d, err = read_json()
+    if err:
+        return err
+    name = str(d.get("name", "")).strip()[:50]
+    email = str(d.get("email", "")).strip().lower()[:254]
+    password = str(d.get("password", ""))
+    if not name:
+        return fail(400, "Please enter your name.")
+    if not EMAIL_RE.match(email):
+        return fail(400, "Please enter a valid email address.")
+    if not 8 <= len(password) <= 200:
+        return fail(400, "Password must be at least 8 characters.")
+    salt = os.urandom(16)
+    con = db()
+    try:
+        cur = con.execute("INSERT INTO users (name, email, salt, pw_hash, created) VALUES (?,?,?,?,?)",
+                          (name, email, salt, hash_password(password, salt), int(time.time())))
         con.commit()
-        return self.session_cookie(token, SESSION_SECONDS)
+        resp = make_response(jsonify({"user": {"name": name, "email": email}}), 201)
+        return attach_session(resp, con, cur.lastrowid)
+    except sqlite3.IntegrityError:
+        return fail(409, "An account with this email already exists.")
+    finally:
+        con.close()
 
-    # ---------- API ----------
-    def api(self, method, path):
-        con = db()
-        try:
-            if (method, path) == ("POST", "/api/signup"):
-                return self.signup(con)
-            if (method, path) == ("POST", "/api/login"):
-                return self.login(con)
-            if (method, path) == ("POST", "/api/logout"):
-                jar = cookies.SimpleCookie(self.headers.get("Cookie", ""))
-                if "session" in jar:
-                    con.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_token(jar["session"].value),))
-                    con.commit()
-                return self.send_json(200, {"ok": True}, self.session_cookie("", 0))
-            if (method, path) == ("POST", "/api/forgot"):
-                return self.forgot(con)
-            if (method, path) == ("POST", "/api/reset"):
-                return self.reset(con)
-            user = self.current_user(con)
-            if not user:
-                return self.fail(401, "Please log in.")
-            if (method, path) == ("GET", "/api/me"):
-                return self.send_json(200, {"user": {"name": user["name"], "email": user["email"]}})
-            if (method, path) == ("GET", "/api/tasks"):
-                rows = con.execute("SELECT * FROM tasks WHERE user_id = ?", (user["id"],)).fetchall()
-                tasks = [{**{k: r[k] for k in ("id", "title", "description", "subject", "due", "priority", "type", "created")},
-                          "done": bool(r["done"])} for r in rows]
-                return self.send_json(200, {"tasks": tasks})
-            if (method, path) == ("PUT", "/api/tasks"):
-                return self.save_tasks(con, user)
-            if (method, path) == ("POST", "/api/account/delete"):
-                return self.delete_account(con, user)
-            self.fail(404, "Not found.")
-        finally:
-            con.close()
 
-    def signup(self, con):
-        d = self.read_json()
-        if d is None:
-            return
-        name = str(d.get("name", "")).strip()[:50]
-        email = str(d.get("email", "")).strip().lower()[:254]
-        password = str(d.get("password", ""))
-        if not name:
-            return self.fail(400, "Please enter your name.")
-        if not EMAIL_RE.match(email):
-            return self.fail(400, "Please enter a valid email address.")
-        if not 8 <= len(password) <= 200:
-            return self.fail(400, "Password must be at least 8 characters.")
-        salt = os.urandom(16)
-        try:
-            cur = con.execute("INSERT INTO users (name, email, salt, pw_hash, created) VALUES (?,?,?,?,?)",
-                              (name, email, salt, hash_password(password, salt), int(time.time())))
-            con.commit()
-        except sqlite3.IntegrityError:
-            return self.fail(409, "An account with this email already exists.")
-        self.send_json(201, {"user": {"name": name, "email": email}}, self.start_session(con, cur.lastrowid))
-
-    def client_ip(self):
-    fwd = self.headers.get("X-Forwarded-For", "")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    addr = getattr(self, "client_address", None)
-    return addr[0] if addr else "unknown"
-
-    def login(self, con):
-        d = self.read_json()
-        if d is None:
-            return
-        email = str(d.get("email", "")).strip().lower()[:254]
-        password = str(d.get("password", ""))[:200]
-        key = (self.client_ip(), email)
-        recent = [t for t in failed_logins.get(key, []) if t > time.time() - 900]
-        if len(recent) >= 5:
-            return self.fail(429, "Too many attempts. Try again in 15 minutes.")
+@app.post("/api/login")
+def login():
+    d, err = read_json()
+    if err:
+        return err
+    email = str(d.get("email", "")).strip().lower()[:254]
+    password = str(d.get("password", ""))[:200]
+    key = (client_ip(), email)
+    recent = [t for t in failed_logins.get(key, []) if t > time.time() - 900]
+    if len(recent) >= 5:
+        return fail(429, "Too many attempts. Try again in 15 minutes.")
+    con = db()
+    try:
         user = con.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
-        # Always hash, even for unknown emails, so timing doesn't reveal which accounts exist
         attempt = hash_password(password, user["salt"] if user else b"0" * 16)
         if not user or not hmac.compare_digest(attempt, user["pw_hash"]):
             failed_logins[key] = recent + [time.time()]
-            return self.fail(401, "Incorrect email or password.")
+            return fail(401, "Incorrect email or password.")
         failed_logins.pop(key, None)
-        self.send_json(200, {"user": {"name": user["name"], "email": user["email"]}}, self.start_session(con, user["id"]))
+        resp = make_response(jsonify({"user": {"name": user["name"], "email": user["email"]}}), 200)
+        return attach_session(resp, con, user["id"])
+    finally:
+        con.close()
 
-    def save_tasks(self, con, user):
-        d = self.read_json()
-        if d is None:
-            return
-        items = d.get("tasks")
-        if not isinstance(items, list) or len(items) > 1000:
-            return self.fail(400, "Invalid task list.")
-        rows = {}
-        for item in items:
-            row = clean_task(item) if isinstance(item, dict) else None
-            if row is None:
-                return self.fail(400, "One of the tasks is invalid.")
-            rows[row[0]] = row
-        with con:  # one transaction: all tasks saved or none
-            con.execute("DELETE FROM tasks WHERE user_id = ?", (user["id"],))
-            con.executemany("INSERT INTO tasks (id, user_id, title, description, subject, due, priority, type, done, created) "
-                            "VALUES (?,?,?,?,?,?,?,?,?,?)", [(r[0], user["id"]) + r[1:] for r in rows.values()])
-        self.send_json(200, {"ok": True, "count": len(rows)})
 
-    def forgot(self, con):
-        """Create a one-hour, single-use reset token and email the link."""
-        d = self.read_json()
-        if d is None:
-            return
-        email = str(d.get("email", "")).strip().lower()[:254]
-        key = ("forgot", self.client_ip())
-        if too_many(key):
-            return self.fail(429, "Too many requests. Try again in 15 minutes.")
-        note_attempt(key)
+@app.post("/api/logout")
+def logout():
+    token = request.cookies.get("session")
+    if token:
+        con = db()
+        try:
+            con.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_token(token),))
+            con.commit()
+        finally:
+            con.close()
+    resp = make_response(jsonify({"ok": True}), 200)
+    resp.set_cookie("session", "", max_age=0, httponly=True, samesite="Lax", secure=SECURE_COOKIE, path="/")
+    return resp
+
+
+@app.post("/api/forgot")
+def forgot():
+    d, err = read_json()
+    if err:
+        return err
+    email = str(d.get("email", "")).strip().lower()[:254]
+    key = ("forgot", client_ip())
+    if too_many(key):
+        return fail(429, "Too many requests. Try again in 15 minutes.")
+    note_attempt(key)
+    con = db()
+    try:
         user = con.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
         if user:
             token = secrets.token_urlsafe(32)
             con.execute("DELETE FROM reset_tokens WHERE user_id = ? OR expires < ?", (user["id"], int(time.time())))
             con.execute("INSERT INTO reset_tokens VALUES (?, ?, ?)", (hash_token(token), int(time.time()) + 3600, user["id"]))
             con.commit()
-            # Token goes after "#" so it never reaches server logs; sent in a thread so timing doesn't reveal accounts
             threading.Thread(target=send_reset_email, args=(email, f"{APP_URL}/#reset={token}"), daemon=True).start()
-        self.send_json(200, {"ok": True})  # same answer whether or not the email exists
+    finally:
+        con.close()
+    return jsonify({"ok": True})
 
-    def reset(self, con):
-        """Set a new password using a reset token, then log the user out everywhere."""
-        d = self.read_json()
-        if d is None:
-            return
-        password = str(d.get("password", ""))
-        if not 8 <= len(password) <= 200:
-            return self.fail(400, "Password must be at least 8 characters.")
+
+@app.post("/api/reset")
+def reset():
+    d, err = read_json()
+    if err:
+        return err
+    password = str(d.get("password", ""))
+    if not 8 <= len(password) <= 200:
+        return fail(400, "Password must be at least 8 characters.")
+    con = db()
+    try:
         row = con.execute("SELECT user_id FROM reset_tokens WHERE token_hash = ? AND expires > ?",
                           (hash_token(str(d.get("token", ""))), int(time.time()))).fetchone()
         if not row:
-            return self.fail(400, "This reset link is invalid or has expired. Please request a new one.")
+            return fail(400, "This reset link is invalid or has expired. Please request a new one.")
         salt = os.urandom(16)
         with con:
             con.execute("UPDATE users SET salt = ?, pw_hash = ? WHERE id = ?", (salt, hash_password(password, salt), row["user_id"]))
             con.execute("DELETE FROM reset_tokens WHERE user_id = ?", (row["user_id"],))
             con.execute("DELETE FROM sessions WHERE user_id = ?", (row["user_id"],))
-        self.send_json(200, {"ok": True})
+        return jsonify({"ok": True})
+    finally:
+        con.close()
 
-    def delete_account(self, con, user):
-        """Permanently delete the account (and, by cascade, its tasks and sessions) after a password check."""
-        d = self.read_json()
-        if d is None:
-            return
+
+@app.get("/api/me")
+def me():
+    con = db()
+    try:
+        user = current_user(con)
+        if not user:
+            return fail(401, "Please log in.")
+        return jsonify({"user": {"name": user["name"], "email": user["email"]}})
+    finally:
+        con.close()
+
+
+@app.get("/api/tasks")
+def get_tasks():
+    con = db()
+    try:
+        user = current_user(con)
+        if not user:
+            return fail(401, "Please log in.")
+        rows = con.execute("SELECT * FROM tasks WHERE user_id = ?", (user["id"],)).fetchall()
+        tasks = [{**{k: r[k] for k in ("id", "title", "description", "subject", "due", "priority", "type", "created")},
+                  "done": bool(r["done"])} for r in rows]
+        return jsonify({"tasks": tasks})
+    finally:
+        con.close()
+
+
+@app.put("/api/tasks")
+def put_tasks():
+    d, err = read_json()
+    if err:
+        return err
+    items = d.get("tasks")
+    if not isinstance(items, list) or len(items) > 1000:
+        return fail(400, "Invalid task list.")
+    rows = {}
+    for item in items:
+        row = clean_task(item) if isinstance(item, dict) else None
+        if row is None:
+            return fail(400, "One of the tasks is invalid.")
+        rows[row[0]] = row
+    con = db()
+    try:
+        user = current_user(con)
+        if not user:
+            return fail(401, "Please log in.")
+        with con:
+            con.execute("DELETE FROM tasks WHERE user_id = ?", (user["id"],))
+            con.executemany("INSERT INTO tasks (id, user_id, title, description, subject, due, priority, type, done, created) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?)", [(r[0], user["id"]) + r[1:] for r in rows.values()])
+        return jsonify({"ok": True, "count": len(rows)})
+    finally:
+        con.close()
+
+
+@app.post("/api/account/delete")
+def delete_account():
+    d, err = read_json()
+    if err:
+        return err
+    con = db()
+    try:
+        user = current_user(con)
+        if not user:
+            return fail(401, "Please log in.")
         key = ("delete", user["id"])
         if too_many(key):
-            return self.fail(429, "Too many attempts. Try again in 15 minutes.")
+            return fail(429, "Too many attempts. Try again in 15 minutes.")
         row = con.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
         if not hmac.compare_digest(hash_password(str(d.get("password", ""))[:200], row["salt"]), row["pw_hash"]):
             note_attempt(key)
-            return self.fail(403, "Incorrect password.")
+            return fail(403, "Incorrect password.")
         con.execute("DELETE FROM users WHERE id = ?", (user["id"],))
         con.commit()
-        self.send_json(200, {"ok": True}, self.session_cookie("", 0))
-
-    # ---------- HTTP verbs ----------
-    def do_GET(self):
-        path = urlsplit(self.path).path
-        if path.startswith("/api/"):
-            return self.api("GET", path)
-        name = STATIC.get(path)
-        if not name:
-            return self.fail(404, "Not found.")
-        with open(os.path.join(BASE, name), "rb") as f:
-            body = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", MIME[os.path.splitext(name)[1]])
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_POST(self):
-        self.api("POST", urlsplit(self.path).path)
-
-    def do_PUT(self):
-        self.api("PUT", urlsplit(self.path).path)
+        resp = make_response(jsonify({"ok": True}), 200)
+        resp.set_cookie("session", "", max_age=0, httponly=True, samesite="Lax", secure=SECURE_COOKIE, path="/")
+        return resp
+    finally:
+        con.close()
 
 
 if __name__ == "__main__":
-    init_db()
-    print(f"TaskMate running at http://{'localhost' if HOST == '127.0.0.1' else HOST}:{PORT}  (Ctrl+C to stop)")
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
-    
-init_db()
-handler = Handler
-init_db()
-
-class handler(Handler):
-    pass
-
+    app.run(host="127.0.0.1", port=PORT)
