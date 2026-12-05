@@ -15,7 +15,7 @@ DB_PATH = "/tmp/taskmate.db" if os.environ.get("VERCEL") else os.path.join(BASE,
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", 8000))
 APP_URL = os.environ.get("APP_URL", f"http://localhost:{PORT}").rstrip("/")  # used in reset-email links
-SECURE_COOKIE = os.environ.get("SECURE") == "1"      # set SECURE=1 when served over HTTPS
+SECURE_COOKIE = os.environ.get("SECURE") == "1" or bool(os.environ.get("VERCEL"))
 SESSION_SECONDS = 30 * 24 * 3600
 # Only these files are ever served, so server.py and the database stay private
 STATIC = {"/": "index.html", "/index.html": "index.html", "/style.css": "style.css", "/script.js": "script.js"}
@@ -231,13 +231,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(409, "An account with this email already exists.")
         self.send_json(201, {"user": {"name": name, "email": email}}, self.start_session(con, cur.lastrowid))
 
+    def client_ip(self):
+    fwd = self.headers.get("X-Forwarded-For", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    addr = getattr(self, "client_address", None)
+    return addr[0] if addr else "unknown"
+
     def login(self, con):
         d = self.read_json()
         if d is None:
             return
         email = str(d.get("email", "")).strip().lower()[:254]
         password = str(d.get("password", ""))[:200]
-        key = (self.client_address[0], email)
+        key = (self.client_ip(), email)
         recent = [t for t in failed_logins.get(key, []) if t > time.time() - 900]
         if len(recent) >= 5:
             return self.fail(429, "Too many attempts. Try again in 15 minutes.")
@@ -275,7 +282,7 @@ class Handler(BaseHTTPRequestHandler):
         if d is None:
             return
         email = str(d.get("email", "")).strip().lower()[:254]
-        key = ("forgot", self.client_address[0])
+        key = ("forgot", self.client_ip())
         if too_many(key):
             return self.fail(429, "Too many requests. Try again in 15 minutes.")
         note_attempt(key)
@@ -356,3 +363,8 @@ if __name__ == "__main__":
     
 init_db()
 handler = Handler
+init_db()
+
+class handler(Handler):
+    pass
+
